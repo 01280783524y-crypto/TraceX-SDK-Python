@@ -1,57 +1,77 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Pattern, Set, Tuple
+from typing import Any, Dict, List, Pattern, Set, Tuple
 
 REDACTED = "[REDACTED]"
 
-_SENSITIVE_KEYS: Set[str] = {
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "secret_key",
-    "api_key",
-    "apikey",
-    "access_token",
-    "refresh_token",
-    "auth_token",
-    "authorization",
-    "bearer",
-    "token",
-    "credit_card",
-    "card_number",
-    "cvv",
-    "ssn",
-}
+_SENSITIVE_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "secret_key",
+        "api_key",
+        "apikey",
+        "x_api_key",
+        "x_tracex_key",
+        "x_auth_token",
+        "tracex_key",
+        "token",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "authorization",
+        "cookie",
+        "set_cookie",
+        "credit_card",
+        "card_number",
+        "cvv",
+        "ssn",
+    }
+)
 
-_REGEX_RULES: List[Tuple[Pattern[str], str]] = [
+_REGEX_RULES: Tuple[Tuple[Pattern[str], str], ...] = (
+    # 1. Bearer tokens
     (
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
-        f"Bearer {REDACTED}",
+        re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9\-._~+/]+=*"),
+        rf"\1 {REDACTED}",
     ),
+    # 2. Password / secret assignments (supports JSON quotes & quoted spaces)
     (
         re.compile(
-            r'(?i)\b(password|passwd|pwd|secret|secret_key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token)\b(\s*[:=]\s*)(["\']?)([^\s"\',;&}]+)\3'
+            r"""(?i)(["']?(?:password|passwd|secret|secret_key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)"""
         ),
-        rf"\1\2\3{REDACTED}\3",
+        rf"\1{REDACTED}",
     ),
+    # 3. API keys / tokens / tracex keys
     (
-        re.compile(r"\b(?:sk|pk|rk|api|key)[_-](?:live|test|prod)?[_-]?[A-Za-z0-9]{12,}\b"),
+        re.compile(
+            r"""(?i)(["']?(?:api[_-]?key|x[_-]api[_-]key|x[_-]tracex[_-]key|access[_-]?token|auth[_-]?token|token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)"""
+        ),
+        rf"\1{REDACTED}",
+    ),
+    # 4. TraceX live/test project keys anywhere in text
+    (
+        re.compile(r"\btracex_(?:live|test)_[A-Za-z0-9_-]+\b"),
         REDACTED,
     ),
+    # 5. 16-digit credit card numbers (with optional spaces or hyphens)
     (
-        re.compile(r"(?<!\d)(?:\d{4}[-\s]?){3}\d{4}(?!\d)"),
+        re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),
         REDACTED,
     ),
-]
+)
 
 
 class PIIScrubber:
-    def __init__(self, extra_sensitive_keys: Optional[Set[str]] = None) -> None:
-        self._sensitive_keys: Set[str] = set(_SENSITIVE_KEYS)
-        if extra_sensitive_keys:
-            self._sensitive_keys.update(k.lower() for k in extra_sensitive_keys)
+    def __init__(self, extra_sensitive_keys: Tuple[str, ...] = ()) -> None:
+        normalized_extras = {self._normalize_key(k) for k in extra_sensitive_keys}
+        self._sensitive_keys = _SENSITIVE_KEYS | normalized_extras
+
+    @staticmethod
+    def _normalize_key(key: str) -> str:
+        return key.strip().lower().replace("-", "_")
 
     def scrub_text(self, text: str) -> str:
         if not text:
@@ -61,25 +81,44 @@ class PIIScrubber:
             result = pattern.sub(replacement, result)
         return result
 
-    def scrub_value(self, value: Any, key_hint: str = "") -> Any:
-        if key_hint and key_hint.lower().strip() in self._sensitive_keys:
+    def scrub_value(
+        self,
+        value: Any,
+        key_hint: str = "",
+        _seen: Set[int] | None = None,
+    ) -> Any:
+        if key_hint and self._normalize_key(key_hint) in self._sensitive_keys:
             if isinstance(value, str) and value.lower().startswith("bearer "):
                 return f"Bearer {REDACTED}"
             return REDACTED
 
         if isinstance(value, str):
             return self.scrub_text(value)
-        if isinstance(value, dict):
-            return self.scrub_dict(value)
-        if isinstance(value, list):
-            return [self.scrub_value(item) for item in value]
-        if isinstance(value, tuple):
-            return tuple(self.scrub_value(item) for item in value)
+
+        if isinstance(value, (dict, list, tuple)):
+            seen: Set[int] = _seen if _seen is not None else set()
+            obj_id = id(value)
+            if obj_id in seen:
+                return "[CYCLIC_REF]"
+            seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    return {
+                        str(k): self.scrub_value(v, key_hint=str(k), _seen=seen)
+                        for k, v in value.items()
+                    }
+                if isinstance(value, list):
+                    return [self.scrub_value(item, _seen=seen) for item in value]
+                return tuple(self.scrub_value(item, _seen=seen) for item in value)
+            finally:
+                seen.discard(obj_id)
+
         return value
 
-    def scrub_dict(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        cleaned: Dict[str, Any] = {}
-        for k, v in data.items():
-            key_str = str(k)
-            cleaned[key_str] = self.scrub_value(v, key_hint=key_str)
-        return cleaned
+    def scrub_dict(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        scrubbed = self.scrub_value(payload)
+        return scrubbed if isinstance(scrubbed, dict) else {}
+
+    def scrub_list(self, items: List[Any]) -> List[Any]:
+        scrubbed = self.scrub_value(items)
+        return scrubbed if isinstance(scrubbed, list) else []

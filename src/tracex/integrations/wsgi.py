@@ -1,105 +1,191 @@
 from __future__ import annotations
 
-import time
-from typing import Any, Callable, Dict, Iterable, List, MutableMapping, Optional, Tuple
+from contextvars import Token
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from tracex.client import Client, Hub
+from tracex.breadcrumbs import (
+    BreadcrumbBuffer,
+    DEFAULT_MAX_BREADCRUMBS,
+    reset_request_breadcrumbs,
+    start_request_breadcrumbs,
+)
+from tracex.client import Hub
+from tracex.scrubber import PIIScrubber
 
-WSGIEnviron = MutableMapping[str, Any]
+Environ = Dict[str, Any]
 StartResponse = Callable[..., Any]
-WSGIApp = Callable[[WSGIEnviron, StartResponse], Iterable[bytes]]
+WSGIApp = Callable[[Environ, StartResponse], Iterable[bytes]]
 
 
-def _extract_wsgi_headers(environ: WSGIEnviron) -> Dict[str, str]:
+def _extract_wsgi_headers(environ: Environ) -> Dict[str, str]:
     headers: Dict[str, str] = {}
-    for key, val in environ.items():
+    for key, value in environ.items():
         if key.startswith("HTTP_"):
             header_name = key[5:].replace("_", "-").lower()
-            headers[header_name] = str(val)
-        elif key in ("CONTENT_TYPE", "CONTENT_LENGTH") and val:
-            headers[key.replace("_", "-").lower()] = str(val)
+            headers[header_name] = str(value)
+        elif key in ("CONTENT_TYPE", "CONTENT_LENGTH") and value:
+            headers[key.replace("_", "-").lower()] = str(value)
     return headers
 
 
+class _WSGIResponseWrapper:
+    def __init__(
+        self,
+        iterable: Iterable[bytes],
+        method: str,
+        path: str,
+        scrubbed_qs: str,
+        scrubbed_headers: Dict[str, str],
+        status_holder: Dict[str, Optional[int]],
+        req_token: Token[Optional[BreadcrumbBuffer]],
+    ) -> None:
+        self._iterable = iterable
+        self._iterator: Iterator[bytes] = iter(iterable)
+        self._method = method
+        self._path = path
+        self._scrubbed_qs = scrubbed_qs
+        self._scrubbed_headers = scrubbed_headers
+        self._status_holder = status_holder
+        self._req_token = req_token
+        self._finished = False
+
+    def __iter__(self) -> _WSGIResponseWrapper:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            self._finalize_success()
+            raise
+        except BaseException as exc:
+            self._finalize_error(exc)
+            raise
+
+    def close(self) -> None:
+        try:
+            if not self._finished:
+                self._finalize_success()
+        finally:
+            close_fn = getattr(self._iterable, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def _finalize_success(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            status_code = self._status_holder["status_code"] if self._status_holder["status_code"] is not None else 200
+            level = "error" if status_code >= 500 else ("warning" if status_code >= 400 else "info")
+            Hub.current().add_breadcrumb(
+                message=f"{self._method} {self._path} -> {status_code}",
+                category="network.http",
+                level=level,
+                action=self._method,
+                target=self._path,
+                data={
+                    "method": self._method,
+                    "path": self._path,
+                    "status_code": status_code,
+                    "query_string": self._scrubbed_qs,
+                    "headers": self._scrubbed_headers,
+                },
+            )
+        finally:
+            reset_request_breadcrumbs(self._req_token)
+
+    def _finalize_error(self, exc: BaseException) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            status_code = self._status_holder["status_code"] if self._status_holder["status_code"] is not None else 500
+            request_meta: Dict[str, Any] = {
+                "method": self._method,
+                "path": self._path,
+                "status_code": status_code,
+                "query_string": self._scrubbed_qs,
+                "headers": self._scrubbed_headers,
+            }
+            Hub.current().add_breadcrumb(
+                message=f"{self._method} {self._path} -> {status_code}",
+                category="network.http",
+                level="error",
+                action=self._method,
+                target=self._path,
+                data=request_meta,
+            )
+            if isinstance(exc, Exception):
+                Hub.current().capture_exception(exc, extra_context={"request": request_meta})
+        finally:
+            reset_request_breadcrumbs(self._req_token)
+
+
 class TraceXWSGIMiddleware:
-    """WSGI adapter middleware for Flask and Django applications."""
+    """Zero-dependency WSGI middleware compatible with Flask and Django."""
 
-    def __init__(self, app: WSGIApp, client: Optional[Client] = None) -> None:
+    def __init__(self, app: WSGIApp) -> None:
         self.app = app
-        self._explicit_client = client
+        self._scrubber = PIIScrubber()
 
-    def _resolve_client(self) -> Optional[Client]:
-        return self._explicit_client if self._explicit_client is not None else Hub.current().client
+    def __call__(self, environ: Environ, start_response: StartResponse) -> Iterable[bytes]:
+        active_client = Hub.current().client
+        maxlen = active_client.max_breadcrumbs if active_client is not None else DEFAULT_MAX_BREADCRUMBS
+        _, req_token = start_request_breadcrumbs(maxlen=maxlen)
 
-    def __call__(self, environ: WSGIEnviron, start_response: StartResponse) -> Iterable[bytes]:
         method = str(environ.get("REQUEST_METHOD", "GET")).upper()
         path = str(environ.get("PATH_INFO", "/"))
         query_string = str(environ.get("QUERY_STRING", ""))
-        headers = _extract_wsgi_headers(environ)
-        request_context: Dict[str, Any] = {
-            "method": method,
-            "path": path,
-            "query_string": query_string,
-            "headers": headers,
-        }
+        scrubbed_headers = self._scrubber.scrub_dict(_extract_wsgi_headers(environ))
+        scrubbed_qs = self._scrubber.scrub_text(query_string)
+        status_holder: Dict[str, Optional[int]] = {"status_code": None}
 
-        status_code = 500
-        start_time = time.perf_counter()
-
-        def custom_start_response(
+        def _wrapped_start_response(
             status: str,
             response_headers: List[Tuple[str, str]],
             exc_info: Any = None,
         ) -> Any:
-            nonlocal status_code
             try:
-                status_code = int(status.split(" ", 1)[0])
+                status_holder["status_code"] = int(status.split(" ", 1)[0])
             except (ValueError, IndexError):
-                status_code = 500
-            return start_response(status, response_headers, exc_info)
+                status_holder["status_code"] = None
+            if exc_info is not None:
+                return start_response(status, response_headers, exc_info)
+            return start_response(status, response_headers)
 
         try:
-            response_iterable = self.app(environ, custom_start_response)
-        except Exception as exc:
-            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
-            active_client = self._resolve_client()
-            if active_client is not None:
-                try:
-                    active_client.add_breadcrumb(
-                        message=f"{method} {path} -> 500",
-                        category="network.http",
-                        level="error",
-                        data={
-                            "method": method,
-                            "path": path,
-                            "status": 500,
-                            "duration_ms": duration_ms,
-                        },
-                    )
-                    active_client.capture_exception(
-                        exc,
-                        extra_context={"request": request_context},
-                    )
-                except Exception:
-                    pass
-            raise
-
-        duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
-        active_client = self._resolve_client()
-        if active_client is not None:
+            response_iterable = self.app(environ, _wrapped_start_response)
+        except BaseException as exc:
             try:
-                level = "error" if status_code >= 500 else ("warning" if status_code >= 400 else "info")
-                active_client.add_breadcrumb(
+                status_code = status_holder["status_code"] if status_holder["status_code"] is not None else 500
+                request_meta: Dict[str, Any] = {
+                    "method": method,
+                    "path": path,
+                    "status_code": status_code,
+                    "query_string": scrubbed_qs,
+                    "headers": scrubbed_headers,
+                }
+                Hub.current().add_breadcrumb(
                     message=f"{method} {path} -> {status_code}",
                     category="network.http",
-                    level=level,
-                    data={
-                        "method": method,
-                        "path": path,
-                        "status": status_code,
-                        "duration_ms": duration_ms,
-                    },
+                    level="error",
+                    action=method,
+                    target=path,
+                    data=request_meta,
                 )
-            except Exception:
-                pass
-        return response_iterable
+                if isinstance(exc, Exception):
+                    Hub.current().capture_exception(exc, extra_context={"request": request_meta})
+            finally:
+                reset_request_breadcrumbs(req_token)
+            raise
+
+        return _WSGIResponseWrapper(
+            iterable=response_iterable,
+            method=method,
+            path=path,
+            scrubbed_qs=scrubbed_qs,
+            scrubbed_headers=scrubbed_headers,
+            status_holder=status_holder,
+            req_token=req_token,
+        )

@@ -53,16 +53,20 @@ def init(
 
 
 def add_breadcrumb(
-    message: str,
+    message: str = "",
     category: str = "custom",
     level: str = "info",
     data: Optional[Dict[str, Any]] = None,
+    action: Optional[str] = None,
+    target: str = "",
 ) -> Optional[Breadcrumb]:
     return Hub.current().add_breadcrumb(
         message=message,
         category=category,
         level=level,
         data=data,
+        action=action,
+        target=target,
     )
 
 

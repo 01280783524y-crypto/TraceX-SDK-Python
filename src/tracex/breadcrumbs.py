@@ -1,25 +1,37 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import threading
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Deque, Dict, FrozenSet, List, Optional
 
-ALLOWED_CATEGORIES: Set[str] = {"network.http", "db.query", "system", "custom"}
 DEFAULT_MAX_BREADCRUMBS = 50
+ALLOWED_CATEGORIES: FrozenSet[str] = frozenset(
+    {"network.http", "db.query", "system", "custom"}
+)
 
 
 @dataclass
 class Breadcrumb:
-    category: str
-    message: str
-    level: str = "info"
-    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    action: str
+    category: str = "custom"
+    target: str = ""
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
     data: Dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, sequence_order: int = 0) -> Dict[str, Any]:
+        return {
+            "sequence_order": sequence_order,
+            "timestamp": self.timestamp,
+            "category": self.category,
+            "action": self.action,
+            "target": self.target,
+            "data": dict(self.data),
+        }
 
 
 class BreadcrumbBuffer:
@@ -27,8 +39,8 @@ class BreadcrumbBuffer:
         if maxlen < 0:
             raise ValueError("maxlen must be non-negative")
         self._maxlen = maxlen
-        self._lock = threading.RLock()
         self._buffer: Deque[Breadcrumb] = deque(maxlen=maxlen)
+        self._lock = threading.RLock()
 
     @property
     def maxlen(self) -> int:
@@ -36,23 +48,26 @@ class BreadcrumbBuffer:
 
     def add(
         self,
-        message: str,
+        message: str = "",
         category: str = "custom",
         level: str = "info",
         data: Optional[Dict[str, Any]] = None,
-        timestamp: Optional[str] = None,
+        action: Optional[str] = None,
+        target: str = "",
     ) -> Breadcrumb:
         normalized_category = category if category in ALLOWED_CATEGORIES else "custom"
-        crumb_data = dict(data) if data else {}
-        if category not in ALLOWED_CATEGORIES and category:
-            crumb_data.setdefault("original_category", category)
+        resolved_action = action if action is not None else (message or normalized_category)
+        payload_data: Dict[str, Any] = dict(data) if data else {}
+        if message and "message" not in payload_data:
+            payload_data["message"] = message
+        if level and "level" not in payload_data:
+            payload_data["level"] = level
 
         crumb = Breadcrumb(
+            action=resolved_action,
             category=normalized_category,
-            message=message,
-            level=level or "info",
-            timestamp=timestamp or datetime.now(timezone.utc).isoformat(),
-            data=crumb_data,
+            target=target,
+            data=payload_data,
         )
         with self._lock:
             self._buffer.append(crumb)
@@ -60,7 +75,10 @@ class BreadcrumbBuffer:
 
     def snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return [crumb.to_dict() for crumb in self._buffer]
+            items: List[Dict[str, Any]] = []
+            for idx, crumb in enumerate(self._buffer, start=1):
+                items.append(crumb.to_dict(sequence_order=idx))
+            return items
 
     def clear(self) -> None:
         with self._lock:
@@ -69,3 +87,24 @@ class BreadcrumbBuffer:
     def __len__(self) -> int:
         with self._lock:
             return len(self._buffer)
+
+
+_request_breadcrumbs: ContextVar[Optional[BreadcrumbBuffer]] = ContextVar(
+    "tracex_request_breadcrumbs", default=None
+)
+
+
+def get_request_breadcrumbs() -> Optional[BreadcrumbBuffer]:
+    return _request_breadcrumbs.get()
+
+
+def start_request_breadcrumbs(
+    maxlen: int = DEFAULT_MAX_BREADCRUMBS,
+) -> tuple[BreadcrumbBuffer, Token[Optional[BreadcrumbBuffer]]]:
+    buf = BreadcrumbBuffer(maxlen=maxlen)
+    token = _request_breadcrumbs.set(buf)
+    return buf, token
+
+
+def reset_request_breadcrumbs(token: Token[Optional[BreadcrumbBuffer]]) -> None:
+    _request_breadcrumbs.reset(token)

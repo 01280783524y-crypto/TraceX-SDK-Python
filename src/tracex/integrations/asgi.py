@@ -1,9 +1,14 @@
 from __future__ import annotations
 
-import time
-from typing import Any, Awaitable, Callable, Dict, Iterable, MutableMapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, MutableMapping, Optional, Tuple
 
-from tracex.client import Client, Hub
+from tracex.breadcrumbs import (
+    DEFAULT_MAX_BREADCRUMBS,
+    reset_request_breadcrumbs,
+    start_request_breadcrumbs,
+)
+from tracex.client import Hub
+from tracex.scrubber import PIIScrubber
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -12,101 +17,86 @@ Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
-def _extract_headers(raw_headers: Optional[Iterable[Tuple[bytes, bytes]]]) -> Dict[str, str]:
+def _extract_asgi_headers(scope: Scope) -> Dict[str, str]:
     headers: Dict[str, str] = {}
-    if not raw_headers:
-        return headers
-    for k, v in raw_headers:
-        try:
-            key = k.decode("latin-1").lower()
-            val = v.decode("latin-1")
-            headers[key] = val
-        except Exception:
-            continue
+    raw_headers = scope.get("headers") or ()
+    for item in raw_headers:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            raw_k, raw_v = item
+            k = raw_k.decode("latin-1") if isinstance(raw_k, bytes) else str(raw_k)
+            v = raw_v.decode("latin-1") if isinstance(raw_v, bytes) else str(raw_v)
+            headers[k.lower()] = v
     return headers
 
 
 class TraceXASGIMiddleware:
-    """ASGI middleware for FastAPI and Starlette applications."""
+    """Zero-dependency ASGI middleware compatible with FastAPI and Starlette."""
 
-    def __init__(self, app: ASGIApp, client: Optional[Client] = None) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self._explicit_client = client
-
-    def _resolve_client(self) -> Optional[Client]:
-        return self._explicit_client if self._explicit_client is not None else Hub.current().client
+        self._scrubber = PIIScrubber()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
+        active_client = Hub.current().client
+        maxlen = active_client.max_breadcrumbs if active_client is not None else DEFAULT_MAX_BREADCRUMBS
+        _, req_token = start_request_breadcrumbs(maxlen=maxlen)
+
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
-        query_bytes = scope.get("query_string", b"")
-        query_string = (
-            query_bytes.decode("latin-1", errors="replace")
-            if isinstance(query_bytes, (bytes, bytearray))
-            else str(query_bytes or "")
-        )
-        headers = _extract_headers(scope.get("headers"))
-        request_context: Dict[str, Any] = {
-            "method": method,
-            "path": path,
-            "query_string": query_string,
-            "headers": headers,
-        }
+        raw_qs = scope.get("query_string", b"")
+        query_string = raw_qs.decode("latin-1") if isinstance(raw_qs, bytes) else str(raw_qs)
+        scrubbed_headers = self._scrubber.scrub_dict(_extract_asgi_headers(scope))
+        scrubbed_qs = self._scrubber.scrub_text(query_string)
+        status_holder: Dict[str, Optional[int]] = {"status_code": None}
 
-        status_code = 500
-        start_time = time.perf_counter()
-
-        async def send_wrapper(message: Message) -> None:
-            nonlocal status_code
+        async def _send_wrapper(message: Message) -> None:
             if message.get("type") == "http.response.start":
-                status_code = int(message.get("status", 500))
+                raw_status = message.get("status")
+                if isinstance(raw_status, int):
+                    status_holder["status_code"] = raw_status
             await send(message)
 
         try:
-            await self.app(scope, receive, send_wrapper)
-        except Exception as exc:
-            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
-            active_client = self._resolve_client()
-            if active_client is not None:
-                try:
-                    active_client.add_breadcrumb(
-                        message=f"{method} {path} -> 500",
-                        category="network.http",
-                        level="error",
-                        data={
-                            "method": method,
-                            "path": path,
-                            "status": 500,
-                            "duration_ms": duration_ms,
-                        },
-                    )
-                    active_client.capture_exception(
-                        exc,
-                        extra_context={"request": request_context},
-                    )
-                except Exception:
-                    pass
+            await self.app(scope, receive, _send_wrapper)
+            status_code = status_holder["status_code"] if status_holder["status_code"] is not None else 200
+            level = "error" if status_code >= 500 else ("warning" if status_code >= 400 else "info")
+            Hub.current().add_breadcrumb(
+                message=f"{method} {path} -> {status_code}",
+                category="network.http",
+                level=level,
+                action=method,
+                target=path,
+                data={
+                    "method": method,
+                    "path": path,
+                    "status_code": status_code,
+                    "query_string": scrubbed_qs,
+                    "headers": scrubbed_headers,
+                },
+            )
+        except BaseException as exc:
+            status_code = status_holder["status_code"] if status_holder["status_code"] is not None else 500
+            request_meta: Dict[str, Any] = {
+                "method": method,
+                "path": path,
+                "status_code": status_code,
+                "query_string": scrubbed_qs,
+                "headers": scrubbed_headers,
+            }
+            Hub.current().add_breadcrumb(
+                message=f"{method} {path} -> {status_code}",
+                category="network.http",
+                level="error",
+                action=method,
+                target=path,
+                data=request_meta,
+            )
+            if isinstance(exc, Exception):
+                Hub.current().capture_exception(exc, extra_context={"request": request_meta})
             raise
-        else:
-            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
-            active_client = self._resolve_client()
-            if active_client is not None:
-                try:
-                    level = "error" if status_code >= 500 else ("warning" if status_code >= 400 else "info")
-                    active_client.add_breadcrumb(
-                        message=f"{method} {path} -> {status_code}",
-                        category="network.http",
-                        level=level,
-                        data={
-                            "method": method,
-                            "path": path,
-                            "status": status_code,
-                            "duration_ms": duration_ms,
-                        },
-                    )
-                except Exception:
-                    pass
+        finally:
+            reset_request_breadcrumbs(req_token)

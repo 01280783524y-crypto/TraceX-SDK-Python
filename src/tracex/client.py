@@ -8,7 +8,12 @@ import threading
 from types import TracebackType
 from typing import Any, Deque, Dict, List, Optional, Type
 
-from tracex.breadcrumbs import Breadcrumb, BreadcrumbBuffer, DEFAULT_MAX_BREADCRUMBS
+from tracex.breadcrumbs import (
+    Breadcrumb,
+    BreadcrumbBuffer,
+    DEFAULT_MAX_BREADCRUMBS,
+    get_request_breadcrumbs,
+)
 from tracex.environment import collect_environment
 from tracex.hooks import GlobalHookManager
 from tracex.scrubber import PIIScrubber
@@ -55,22 +60,29 @@ class Client:
 
     @property
     def breadcrumbs(self) -> BreadcrumbBuffer:
-        return self._breadcrumbs
+        req_buf = get_request_breadcrumbs()
+        return req_buf if req_buf is not None else self._breadcrumbs
 
     def add_breadcrumb(
         self,
-        message: str,
+        message: str = "",
         category: str = "custom",
         level: str = "info",
         data: Optional[Dict[str, Any]] = None,
+        action: Optional[str] = None,
+        target: str = "",
     ) -> Breadcrumb:
-        scrubbed_message = self._scrubber.scrub_text(message)
+        scrubbed_message = self._scrubber.scrub_text(message) if message else ""
+        scrubbed_action = self._scrubber.scrub_text(action) if action is not None else None
+        scrubbed_target = self._scrubber.scrub_text(target) if target else ""
         scrubbed_data = self._scrubber.scrub_dict(data) if data else None
-        return self._breadcrumbs.add(
+        return self.breadcrumbs.add(
             message=scrubbed_message,
             category=category,
             level=level,
             data=scrubbed_data,
+            action=scrubbed_action,
+            target=scrubbed_target,
         )
 
     def attach_asyncio_loop(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
@@ -88,10 +100,30 @@ class Client:
             app_version=self.app_version,
             environment_name=self.environment,
         )
-        raw_breadcrumbs = self._breadcrumbs.snapshot()
+        raw_breadcrumbs = self.breadcrumbs.snapshot()
         scrubbed_breadcrumbs = [self._scrubber.scrub_dict(b) for b in raw_breadcrumbs]
 
-        payload: Dict[str, Any] = {
+        if extra_context:
+            scrubbed_context = self._scrubber.scrub_dict(extra_context)
+            if scrubbed_breadcrumbs:
+                last_data = scrubbed_breadcrumbs[-1].get("data")
+                if isinstance(last_data, dict):
+                    last_data.update(scrubbed_context)
+                else:
+                    scrubbed_breadcrumbs[-1]["data"] = scrubbed_context
+            else:
+                scrubbed_breadcrumbs.append(
+                    {
+                        "sequence_order": 1,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "category": "custom",
+                        "action": "exception.context",
+                        "target": "",
+                        "data": scrubbed_context,
+                    }
+                )
+
+        return {
             "project_key": self.project_key,
             "occurred_at": datetime.now(timezone.utc).isoformat(),
             "platform": "python",
@@ -102,9 +134,6 @@ class Client:
             "environment": env_dto.to_dict(),
             "breadcrumbs": scrubbed_breadcrumbs,
         }
-        if extra_context:
-            payload["context"] = self._scrubber.scrub_dict(extra_context)
-        return payload
 
     def capture_exception(
         self,
@@ -172,10 +201,12 @@ class Hub:
 
     def add_breadcrumb(
         self,
-        message: str,
+        message: str = "",
         category: str = "custom",
         level: str = "info",
         data: Optional[Dict[str, Any]] = None,
+        action: Optional[str] = None,
+        target: str = "",
     ) -> Optional[Breadcrumb]:
         with self._lock:
             active = self._client
@@ -186,6 +217,8 @@ class Hub:
             category=category,
             level=level,
             data=data,
+            action=action,
+            target=target,
         )
 
     def capture_exception(
