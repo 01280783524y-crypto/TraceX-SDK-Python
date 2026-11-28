@@ -107,4 +107,7 @@ def start_request_breadcrumbs(
 
 
 def reset_request_breadcrumbs(token: Token[Optional[BreadcrumbBuffer]]) -> None:
-    _request_breadcrumbs.reset(token)
+    try:
+        _request_breadcrumbs.reset(token)
+    except ValueError:
+        _request_breadcrumbs.set(None)

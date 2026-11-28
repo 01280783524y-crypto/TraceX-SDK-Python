@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Iterable, List, MutableMapping, Tuple
+from typing import Any, Iterable, Iterator, List, MutableMapping, Tuple
 
 import pytest
 
@@ -76,20 +76,31 @@ def test_asgi_middleware_isolates_concurrent_requests_and_preserves_context() ->
     assert crumbs[0]["target"] == "profile"
     assert crumbs[1]["action"] == "POST"
     assert crumbs[1]["target"] == "/user-b"
-    assert crumbs[1]["data"]["status_code"] == 500
-    assert "top_secret_jwt_123" not in crumbs[1]["data"]["request"]["headers"]["authorization"]
-    assert "secret_cookie_val" not in crumbs[1]["data"]["request"]["headers"]["cookie"]
+    req_meta = crumbs[1]["data"]["request"]
+    assert req_meta["status_code"] == 500
+    assert isinstance(req_meta["duration_ms"], float)
+    assert "top_secret_jwt_123" not in req_meta["headers"]["authorization"]
+    assert "secret_cookie_val" not in req_meta["headers"]["cookie"]
     Hub.current().reset()
 
 
-def test_wsgi_middleware_wraps_streaming_and_traps_route_exception() -> None:
+def test_wsgi_middleware_wraps_streaming_close_and_traps_route_exception() -> None:
     Hub.current().reset()
     client = tracex.init(project_key="proj_wsgi", install_hooks=False)
+    closed_flag: List[bool] = []
+
+    class ClosableStream:
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"part-1"
+            yield b"part-2"
+
+        def close(self) -> None:
+            closed_flag.append(True)
 
     def sample_wsgi_app(environ: Any, start_response: Any) -> Iterable[bytes]:
         if environ.get("PATH_INFO") == "/health":
             start_response("200 OK", [("Content-Type", "text/plain")])
-            return [b"healthy"]
+            return ClosableStream()
 
         def stream_crash() -> Iterable[bytes]:
             start_response("200 OK", [("Content-Type", "text/plain")])
@@ -100,11 +111,16 @@ def test_wsgi_middleware_wraps_streaming_and_traps_route_exception() -> None:
 
     app = TraceXWSGIMiddleware(sample_wsgi_app)
 
-    def dummy_start_response(status: str, headers: List[Tuple[str, str]], exc_info: Any = None) -> None:
-        assert exc_info is None
+    def strict_two_arg_start_response(status: str, headers: List[Tuple[str, str]]) -> None:
+        pass
 
-    body = list(app({"REQUEST_METHOD": "GET", "PATH_INFO": "/health"}, dummy_start_response))
-    assert body == [b"healthy"]
+    wrapped = app({"REQUEST_METHOD": "GET", "PATH_INFO": "/health"}, strict_two_arg_start_response)
+    body = list(wrapped)
+    assert body == [b"part-1", b"part-2"]
+    close_fn = getattr(wrapped, "close", None)
+    assert callable(close_fn)
+    close_fn()
+    assert closed_flag == [True]
 
     with pytest.raises(ValueError, match="flask streaming crash"):
         list(
@@ -115,7 +131,7 @@ def test_wsgi_middleware_wraps_streaming_and_traps_route_exception() -> None:
                     "HTTP_AUTHORIZATION": "Bearer wsgi_secret_token",
                     "HTTP_X_API_KEY": "secret_wsgi_api_key",
                 },
-                dummy_start_response,
+                strict_two_arg_start_response,
             )
         )
 
@@ -125,6 +141,8 @@ def test_wsgi_middleware_wraps_streaming_and_traps_route_exception() -> None:
     crumb = event["breadcrumbs"][0]
     assert crumb["action"] == "DELETE"
     assert crumb["target"] == "/items/9"
-    assert "wsgi_secret_token" not in crumb["data"]["request"]["headers"]["authorization"]
-    assert "secret_wsgi_api_key" not in crumb["data"]["request"]["headers"]["x-api-key"]
+    req_meta = crumb["data"]["request"]
+    assert isinstance(req_meta["duration_ms"], float)
+    assert "wsgi_secret_token" not in req_meta["headers"]["authorization"]
+    assert "secret_wsgi_api_key" not in req_meta["headers"]["x-api-key"]
     Hub.current().reset()

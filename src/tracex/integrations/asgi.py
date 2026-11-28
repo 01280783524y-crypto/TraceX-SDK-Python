@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, Dict, MutableMapping, Optional, Tuple
+from contextvars import Token
+import time
+from typing import Any, Awaitable, Callable, Dict, MutableMapping, Optional
 
 from tracex.breadcrumbs import (
+    BreadcrumbBuffer,
     DEFAULT_MAX_BREADCRUMBS,
     reset_request_breadcrumbs,
     start_request_breadcrumbs,
@@ -41,16 +44,12 @@ class TraceXASGIMiddleware:
             await self.app(scope, receive, send)
             return
 
-        active_client = Hub.current().client
-        maxlen = active_client.max_breadcrumbs if active_client is not None else DEFAULT_MAX_BREADCRUMBS
-        _, req_token = start_request_breadcrumbs(maxlen=maxlen)
-
-        method = str(scope.get("method", "GET")).upper()
-        path = str(scope.get("path", "/"))
-        raw_qs = scope.get("query_string", b"")
-        query_string = raw_qs.decode("latin-1") if isinstance(raw_qs, bytes) else str(raw_qs)
-        scrubbed_headers = self._scrubber.scrub_dict(_extract_asgi_headers(scope))
-        scrubbed_qs = self._scrubber.scrub_text(query_string)
+        req_token: Optional[Token[Optional[BreadcrumbBuffer]]] = None
+        start_time = time.perf_counter()
+        method = "GET"
+        path = "/"
+        scrubbed_qs = ""
+        scrubbed_headers: Dict[str, str] = {}
         status_holder: Dict[str, Optional[int]] = {"status_code": None}
 
         async def _send_wrapper(message: Message) -> None:
@@ -61,42 +60,80 @@ class TraceXASGIMiddleware:
             await send(message)
 
         try:
+            try:
+                active_client = Hub.current().client
+                maxlen = (
+                    active_client.max_breadcrumbs
+                    if active_client is not None
+                    else DEFAULT_MAX_BREADCRUMBS
+                )
+                _, req_token = start_request_breadcrumbs(maxlen=maxlen)
+                method = str(scope.get("method", "GET")).upper()
+                path = str(scope.get("path", "/"))
+                raw_qs = scope.get("query_string", b"")
+                query_string = raw_qs.decode("latin-1") if isinstance(raw_qs, bytes) else str(raw_qs)
+                scrubbed_headers = self._scrubber.scrub_dict(_extract_asgi_headers(scope))
+                scrubbed_qs = self._scrubber.scrub_text(query_string)
+            except Exception:
+                pass
+
             await self.app(scope, receive, _send_wrapper)
-            status_code = status_holder["status_code"] if status_holder["status_code"] is not None else 200
-            level = "error" if status_code >= 500 else ("warning" if status_code >= 400 else "info")
-            Hub.current().add_breadcrumb(
-                message=f"{method} {path} -> {status_code}",
-                category="network.http",
-                level=level,
-                action=method,
-                target=path,
-                data={
+
+            try:
+                duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+                status_code = (
+                    status_holder["status_code"]
+                    if status_holder["status_code"] is not None
+                    else 200
+                )
+                level = "error" if status_code >= 500 else ("warning" if status_code >= 400 else "info")
+                Hub.current().add_breadcrumb(
+                    message=f"{method} {path} -> {status_code}",
+                    category="network.http",
+                    level=level,
+                    action=method,
+                    target=path,
+                    data={
+                        "method": method,
+                        "path": path,
+                        "status_code": status_code,
+                        "duration_ms": duration_ms,
+                        "query_string": scrubbed_qs,
+                        "headers": scrubbed_headers,
+                    },
+                )
+            except Exception:
+                pass
+        except BaseException as exc:
+            try:
+                duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+                status_code = (
+                    status_holder["status_code"]
+                    if status_holder["status_code"] is not None
+                    else 500
+                )
+                request_meta: Dict[str, Any] = {
                     "method": method,
                     "path": path,
                     "status_code": status_code,
+                    "duration_ms": duration_ms,
                     "query_string": scrubbed_qs,
                     "headers": scrubbed_headers,
-                },
-            )
-        except BaseException as exc:
-            status_code = status_holder["status_code"] if status_holder["status_code"] is not None else 500
-            request_meta: Dict[str, Any] = {
-                "method": method,
-                "path": path,
-                "status_code": status_code,
-                "query_string": scrubbed_qs,
-                "headers": scrubbed_headers,
-            }
-            Hub.current().add_breadcrumb(
-                message=f"{method} {path} -> {status_code}",
-                category="network.http",
-                level="error",
-                action=method,
-                target=path,
-                data=request_meta,
-            )
-            if isinstance(exc, Exception):
-                Hub.current().capture_exception(exc, extra_context={"request": request_meta})
+                }
+                crumb = Hub.current().add_breadcrumb(
+                    message=f"{method} {path} -> {status_code}",
+                    category="network.http",
+                    level="error",
+                    action=method,
+                    target=path,
+                    data={"request": request_meta},
+                )
+                if isinstance(exc, Exception):
+                    extra = {"request": request_meta} if crumb is None else None
+                    Hub.current().capture_exception(exc, extra_context=extra)
+            except Exception:
+                pass
             raise
         finally:
-            reset_request_breadcrumbs(req_token)
+            if req_token is not None:
+                reset_request_breadcrumbs(req_token)

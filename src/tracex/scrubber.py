@@ -9,6 +9,7 @@ _SENSITIVE_KEYS = frozenset(
     {
         "password",
         "passwd",
+        "pwd",
         "secret",
         "secret_key",
         "api_key",
@@ -37,26 +38,31 @@ _REGEX_RULES: Tuple[Tuple[Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9\-._~+/]+=*"),
         rf"\1 {REDACTED}",
     ),
-    # 2. Password / secret assignments (supports JSON quotes & quoted spaces)
+    # 2. Password / pwd / secret assignments (supports JSON quotes, spaces in quotes, and & query delimiters)
     (
         re.compile(
-            r"""(?i)(["']?(?:password|passwd|secret|secret_key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)"""
+            r"""(?i)(["']?(?:password|passwd|pwd|secret|secret_key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}"']+)"""
         ),
         rf"\1{REDACTED}",
     ),
-    # 3. API keys / tokens / tracex keys
+    # 3. API keys / tokens assignments (preserves & query delimiters)
     (
         re.compile(
-            r"""(?i)(["']?(?:api[_-]?key|x[_-]api[_-]key|x[_-]tracex[_-]key|access[_-]?token|auth[_-]?token|token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)"""
+            r"""(?i)(["']?(?:api[_-]?key|x[_-]api[_-]key|x[_-]tracex[_-]key|access[_-]?token|auth[_-]?token|token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}"']+)"""
         ),
         rf"\1{REDACTED}",
     ),
-    # 4. TraceX live/test project keys anywhere in text
+    # 4. Standalone provider API keys (sk_live_*, pk_test_*, rk_prod_*, etc.)
+    (
+        re.compile(r"\b(?:sk|pk|rk)[_-](?:live|test|prod)[_-][A-Za-z0-9]{12,}\b"),
+        REDACTED,
+    ),
+    # 5. Standalone TraceX live/test project keys
     (
         re.compile(r"\btracex_(?:live|test)_[A-Za-z0-9_-]+\b"),
         REDACTED,
     ),
-    # 5. 16-digit credit card numbers (with optional spaces or hyphens)
+    # 6. 16-digit credit card numbers (with optional spaces or hyphens)
     (
         re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),
         REDACTED,
