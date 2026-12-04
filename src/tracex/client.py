@@ -18,8 +18,8 @@ from tracex.buffer import SQLiteBuffer
 from tracex.dispatcher import (
     BackgroundDispatcher,
     DEFAULT_EDGE_ENDPOINT,
-    DEFAULT_ORIGIN_ENDPOINT,
     TransportCallable,
+    _UNSET,
 )
 from tracex.environment import collect_environment
 from tracex.hooks import GlobalHookManager
@@ -35,12 +35,13 @@ class Client:
         self,
         project_key: str,
         endpoint: str = DEFAULT_ENDPOINT,
-        origin_endpoint: Optional[str] = DEFAULT_ORIGIN_ENDPOINT,
+        origin_endpoint: Any = _UNSET,
         environment: str = "production",
         app_version: str = "1.0.0",
         max_breadcrumbs: int = DEFAULT_MAX_BREADCRUMBS,
         install_hooks: bool = True,
         enable_background_dispatch: bool = True,
+        enable_gzip: bool = True,
         sqlite_path: Optional[str] = None,
         transport: Optional[TransportCallable] = None,
     ) -> None:
@@ -50,13 +51,11 @@ class Client:
             raise ValueError("max_breadcrumbs must be non-negative")
 
         self.project_key = project_key.strip()
-        self.endpoint = endpoint or DEFAULT_ENDPOINT
-        self.origin_endpoint = (
-            origin_endpoint if origin_endpoint is not None else DEFAULT_ORIGIN_ENDPOINT
-        )
+        self.endpoint = endpoint.strip() if endpoint and endpoint.strip() else DEFAULT_ENDPOINT
         self.environment = environment or "production"
         self.app_version = app_version or "1.0.0"
         self.max_breadcrumbs = max_breadcrumbs
+        self.enable_gzip = enable_gzip
         self._install_hooks = install_hooks
         self._enable_background_dispatch = enable_background_dispatch
         self._lock = threading.RLock()
@@ -68,15 +67,29 @@ class Client:
         self._sqlite_buffer: Optional[SQLiteBuffer] = None
         self._dispatcher: Optional[BackgroundDispatcher] = None
         if enable_background_dispatch:
-            self._sqlite_buffer = SQLiteBuffer(db_path=sqlite_path)
+            self._sqlite_buffer = SQLiteBuffer(
+                db_path=sqlite_path,
+                project_key=self.project_key,
+            )
             self._dispatcher = BackgroundDispatcher(
                 project_key=self.project_key,
                 endpoint=self.endpoint,
-                origin_endpoint=self.origin_endpoint,
+                origin_endpoint=origin_endpoint,
                 sqlite_buffer=self._sqlite_buffer,
+                enable_gzip=enable_gzip,
                 transport=transport,
                 auto_start=True,
             )
+            self.origin_endpoint: Optional[str] = self._dispatcher.origin_endpoint
+        else:
+            if origin_endpoint is _UNSET:
+                self.origin_endpoint = None
+            elif origin_endpoint is None or (
+                isinstance(origin_endpoint, str) and not origin_endpoint.strip()
+            ):
+                self.origin_endpoint = None
+            else:
+                self.origin_endpoint = str(origin_endpoint).strip()
 
         if install_hooks:
             self._hook_manager.install()
@@ -214,9 +227,11 @@ class Client:
     def close(self) -> None:
         self._hook_manager.uninstall()
         if self._dispatcher is not None:
-            self._dispatcher.close(timeout=1.0)
+            self._dispatcher.close(timeout=2.0)
         if self._sqlite_buffer is not None:
-            self._sqlite_buffer.close()
+            worker = self._dispatcher._worker if self._dispatcher is not None else None
+            if worker is None or not worker.is_alive():
+                self._sqlite_buffer.close()
 
 
 class Hub:

@@ -6,7 +6,12 @@ from typing import Any, Dict, Optional
 from tracex.breadcrumbs import Breadcrumb, BreadcrumbBuffer
 from tracex.buffer import SQLiteBuffer
 from tracex.client import Client, DEFAULT_ENDPOINT, Hub
-from tracex.dispatcher import BackgroundDispatcher, DEFAULT_ORIGIN_ENDPOINT, TransportCallable
+from tracex.dispatcher import (
+    BackgroundDispatcher,
+    DEFAULT_ORIGIN_ENDPOINT,
+    TransportCallable,
+    _UNSET,
+)
 from tracex.integrations.asgi import TraceXASGIMiddleware
 from tracex.integrations.wsgi import TraceXWSGIMiddleware
 from tracex.scrubber import PIIScrubber
@@ -34,12 +39,13 @@ __all__ = [
 def init(
     project_key: str,
     endpoint: str = DEFAULT_ENDPOINT,
-    origin_endpoint: Optional[str] = DEFAULT_ORIGIN_ENDPOINT,
+    origin_endpoint: Any = _UNSET,
     environment: str = "production",
     app_version: str = "1.0.0",
     max_breadcrumbs: int = 50,
     install_hooks: bool = True,
     enable_background_dispatch: bool = True,
+    enable_gzip: bool = True,
     sqlite_path: Optional[str] = None,
     transport: Optional[TransportCallable] = None,
 ) -> Client:
@@ -58,6 +64,7 @@ def init(
         max_breadcrumbs=max_breadcrumbs,
         install_hooks=install_hooks,
         enable_background_dispatch=enable_background_dispatch,
+        enable_gzip=enable_gzip,
         sqlite_path=sqlite_path,
         transport=transport,
     )
