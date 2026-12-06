@@ -193,6 +193,10 @@ class BackgroundDispatcher:
     def queue_size(self) -> int:
         return self._queue.qsize()
 
+    def adopt_buffer_ownership(self) -> None:
+        with self._state_lock:
+            self._owns_buffer = True
+
     def start(self) -> None:
         with self._state_lock:
             if self._closed:
@@ -208,15 +212,16 @@ class BackgroundDispatcher:
             self._worker.start()
 
     def enqueue(self, payload: Dict[str, Any]) -> bool:
-        if self._stop_event.is_set() or self._closed:
-            self.buffer.enqueue(payload)
-            return False
-        try:
-            self._queue.put_nowait(payload)
-            return True
-        except queue.Full:
-            self.buffer.enqueue(payload)
-            return False
+        with self._state_lock:
+            if self._stop_event.is_set() or self._closed:
+                self.buffer.enqueue(payload)
+                return False
+            try:
+                self._queue.put_nowait(payload)
+                return True
+            except queue.Full:
+                self.buffer.enqueue(payload)
+                return False
 
     def prepare_wire_payload(self, data_obj: Any) -> Tuple[bytes, Dict[str, str]]:
         raw_bytes = json.dumps(data_obj, separators=(",", ":"), default=str).encode("utf-8")
@@ -354,7 +359,6 @@ class BackgroundDispatcher:
                     deleted = self.buffer.delete_ids([rec.id for rec in records])
                     total_flushed += deleted
                 elif outcome is DispatchOutcome.PERMANENT_FAILURE:
-                    # Drop poison-pill batch rejected permanently by server (4xx)
                     self.buffer.delete_ids([rec.id for rec in records])
                 else:
                     break
@@ -381,7 +385,9 @@ class BackgroundDispatcher:
                 finally:
                     self._queue.task_done()
         finally:
-            if self._owns_buffer and self._closed:
+            with self._state_lock:
+                should_close = self._owns_buffer and self._closed
+            if should_close:
                 self.buffer.close()
 
     def flush(self, timeout: float = 2.0) -> None:
@@ -434,8 +440,9 @@ class BackgroundDispatcher:
         if worker is not None and worker.is_alive():
             worker.join(timeout=timeout)
 
-        # Spool any remaining queued items if worker did not drain before timeout
         self._drain_queue_to_sqlite()
 
-        if self._owns_buffer and (worker is None or not worker.is_alive()):
+        with self._state_lock:
+            can_close_now = self._owns_buffer and (worker is None or not worker.is_alive())
+        if can_close_now:
             self.buffer.close()
