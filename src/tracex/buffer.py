@@ -156,8 +156,8 @@ class SQLiteBuffer:
                     except (ValueError, TypeError):
                         corrupt_ids.append(row_id)
 
-                if corrupt_ids:
-                    self.delete_ids(corrupt_ids)
+                if corrupt_ids and self.delete_ids(corrupt_ids) <= 0:
+                    return records
                 if records or not corrupt_ids:
                     return records
 

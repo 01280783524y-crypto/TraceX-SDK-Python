@@ -175,6 +175,7 @@ class BackgroundDispatcher:
         self._state_lock = threading.RLock()
         self._flush_lock = threading.RLock()
         self._worker: Optional[threading.Thread] = None
+        self._worker_exited = False
         self._closed = False
 
         self._atexit_cb: Optional[Callable[[], None]] = None
@@ -194,8 +195,13 @@ class BackgroundDispatcher:
         return self._queue.qsize()
 
     def adopt_buffer_ownership(self) -> None:
+        close_now = False
         with self._state_lock:
             self._owns_buffer = True
+            if self._closed and (self._worker is None or self._worker_exited):
+                close_now = True
+        if close_now:
+            self.buffer.close()
 
     def start(self) -> None:
         with self._state_lock:
@@ -204,6 +210,7 @@ class BackgroundDispatcher:
             if self._worker is not None and self._worker.is_alive():
                 return
             self._stop_event.clear()
+            self._worker_exited = False
             self._worker = threading.Thread(
                 target=self._worker_loop,
                 name="tracex-telemetry-dispatcher",
@@ -386,6 +393,7 @@ class BackgroundDispatcher:
                     self._queue.task_done()
         finally:
             with self._state_lock:
+                self._worker_exited = True
                 should_close = self._owns_buffer and self._closed
             if should_close:
                 self.buffer.close()
@@ -443,6 +451,6 @@ class BackgroundDispatcher:
         self._drain_queue_to_sqlite()
 
         with self._state_lock:
-            can_close_now = self._owns_buffer and (worker is None or not worker.is_alive())
+            can_close_now = self._owns_buffer and (worker is None or self._worker_exited)
         if can_close_now:
             self.buffer.close()
