@@ -364,9 +364,13 @@ class BackgroundDispatcher:
                 )
                 if outcome is DispatchOutcome.DELIVERED:
                     deleted = self.buffer.delete_ids([rec.id for rec in records])
+                    if deleted <= 0:
+                        break
                     total_flushed += deleted
                 elif outcome is DispatchOutcome.PERMANENT_FAILURE:
-                    self.buffer.delete_ids([rec.id for rec in records])
+                    deleted = self.buffer.delete_ids([rec.id for rec in records])
+                    if deleted <= 0:
+                        break
                 else:
                     break
             return total_flushed
